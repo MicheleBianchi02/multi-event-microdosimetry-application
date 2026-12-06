@@ -583,3 +583,60 @@ def test_export_header_records_highpass(dialogs, monkeypatch, tmp_path):
     assert any("# highpass_hz: 100.0" in l for l in header)
     assert any("Butterworth" in l for l in header)
     window.close()
+
+
+# ------------------------------------------------------- CDS histogram
+
+def test_cds_hist_bins_lsb_exact():
+    from views.live_ramp_window import _cds_hist_bins
+    lsb = 10.0 / (2 ** 20 - 1)
+
+    # discrete differences land on integer LSBs; empty levels keep their
+    # zero-height bin (the quantization comb is information)
+    diff = np.array([0, 1, 2, 5, 5, 2]) * lsb
+    centers, counts, width = _cds_hist_bins(diff, lsb)
+    assert np.allclose(np.rint(centers / lsb), [0, 1, 2, 3, 4, 5])
+    assert list(counts) == [1, 1, 2, 0, 0, 2]
+    assert width == pytest.approx(lsb)
+
+    # float noise from the volts conversion must not misplace a bin
+    rng = np.random.default_rng(1)
+    k = rng.integers(-30, 30, 500)
+    centers, counts, width = _cds_hist_bins(
+        k * lsb + rng.normal(0, 1e-12, 500), lsb)
+    assert width == pytest.approx(lsb)
+    assert np.rint(centers / lsb).min() == k.min()
+    assert np.rint(centers / lsb).max() == k.max()
+
+    # 2^b coarsening stays LSB-aligned
+    diff = np.arange(17) * lsb
+    centers, counts, width = _cds_hist_bins(diff, lsb, group_lsb=4)
+    assert width == pytest.approx(4 * lsb)
+    assert np.rint(centers / (4 * lsb)).tolist() == [0, 1, 2, 3, 4]
+    assert list(counts) == [4, 4, 4, 4, 1]   # last group partial (1 sample)
+
+    # degenerate span groups past the cap
+    centers, counts, width = _cds_hist_bins(
+        np.array([0.0, 20000 * lsb]), lsb, max_bins=8192)
+    assert width > lsb and len(centers) <= 8192
+
+
+def test_cds_hist_combo_rebins_without_reset(dialogs):
+    service = FakeHardwareService(windows=3)
+    window = make_window(service)
+    window._try_start()
+    assert wait_windows(window, 3)
+    assert window.hist_bin_combo.currentData() == 0      # default 1 LSB
+
+    window._poll()                     # the timer does not run headless
+    sink = window.sink
+    snap = sink.snapshot(0)
+    assert "histogram bin: 1 LSB" in window.cds_stats_label.text()
+
+    window.hist_bin_combo.setCurrentIndex(2)             # 2^2 = 4 LSB
+    assert "histogram bin: 4 LSB" in window.cds_stats_label.text()
+    # display-only: the accumulated results survive
+    after = sink.snapshot(0)
+    assert after["count"] == snap["count"] == 3
+    assert np.array_equal(after["diff_v"], snap["diff_v"])
+    window.close()

@@ -409,11 +409,12 @@ class NIDAQmxAcquisition(IDataAcquisition):
 
         self._task = task
         self._reader = AnalogMultiChannelReader(task.in_stream)
-        # Explicit-count reads into the oversized buffer (n = min(avail,
-        # block) <= buffer width, guaranteed by construction): the
-        # wrapper's array verification demands an EXACT (chans, count)
-        # shape — which a fixed buffer violates for every count != block,
-        # READ_ALL included (it resolves to avail) — so it is disabled.
+        # Explicit counts only (never READ_ALL_AVAILABLE, which the wrapper
+        # resolves to avail_samp_per_chan), each read into an EXACTLY shaped
+        # contiguous (chans, n) view of a flat store — in _read_loop; the
+        # shape is what keeps the channels apart (B79), not a formality.
+        # The wrapper's array verification would accept exactly those views;
+        # it stays disabled (B30) because the driver guarantees the shape.
         self._reader.verify_array_shape = False
         self._stop_event.clear()
         self._error = False
@@ -486,7 +487,7 @@ class NIDAQmxAcquisition(IDataAcquisition):
     # ------------------------------------------------------------- reader
 
     def _read_loop(self, session, ramp_sink, block, expected_rate):
-        buffer = np.empty((len(self._channel_plan), block), dtype=np.float64)
+        n_ch = len(self._channel_plan)
         # volts -> zero-based uint32 counts over the applied bipolar range
         vmin = self._input_range.min_volts
         full = float(2**self.ADC_BITS - 1)
@@ -494,11 +495,25 @@ class NIDAQmxAcquisition(IDataAcquisition):
 
         # plan entries are (channel_id, termination[, adc_input]) — index [0]
         channel_indices = [0 if entry[0] == "ch1" else 1 for entry in self._channel_plan]
-        counters = [0] * len(self._channel_plan)
+        counters = [0] * n_ch
         wait_timeout = self._read_timeout_s(1, expected_rate)
 
-        def deliver(count):
-            view = buffer[:, :count]
+        # Flat backing store.  The wrapper hands DAQmx the raw array with
+        # FillMode.GROUP_BY_CHANNEL, so the card packs the samples from the
+        # FIRST element of whatever it is given: channel 0's k samples, then
+        # channel 1's k, ... — k being the count it actually read.  It knows
+        # nothing about a 2-D row stride: reading into an oversized
+        # (chans, block) array left the rows aligned with the channels only
+        # when k equalled the full width.  Every shorter read put the later
+        # channels' samples where row 0's tail is and never touched row 1,
+        # which then held whatever np.empty or an older read left there —
+        # mid-scale from fresh pages, i.e. a flat line on every channel but
+        # the first (B79).  Hence: hand over an exactly shaped (chans, n)
+        # view, and take the delivery view by the count actually read.
+        flat = np.empty(n_ch * block, dtype=np.float64)
+
+        def deliver(data, count):
+            view = data[:, :count]
             # zero-based counts over the applied bipolar range; NI clamps
             # out-of-range readings, so railing at full scale *is* the
             # overflow indication
@@ -517,14 +532,17 @@ class NIDAQmxAcquisition(IDataAcquisition):
             buffer) are delivered — dropping them would silently shift
             the window grid, because the sink counters would not advance
             (B31)."""
+            # a C-contiguous VIEW of the store's start: no copy, exact shape
+            data = flat[: n_ch * n].reshape(n_ch, n)
             try:
-                read = self._reader.read_many_sample(buffer, n, timeout=timeout)
+                read = self._reader.read_many_sample(data, n, timeout=timeout)
             except Exception as exc:
                 if getattr(exc, "error_code", None) != READ_TIMEOUT_CODE:
                     raise
                 read = int(getattr(exc, "samps_per_chan_read", 0) or 0)
             if read > 0:
-                deliver(read)
+                # packed by the count READ, not the count requested
+                deliver(flat[: n_ch * read].reshape(n_ch, read), read)
             return read
 
         in_stream = self._task.in_stream
@@ -561,11 +579,11 @@ class NIDAQmxAcquisition(IDataAcquisition):
                         last_progress_t = now
                     continue
                 # Explicit count — never READ_ALL_AVAILABLE: the wrapper
-                # resolves it to avail_samp_per_chan and its array check
-                # demands the buffer be shaped (chans, avail) EXACTLY,
-                # which the fixed oversized buffer never is (B30).  With
-                # n = min(avail, block) the samples are already in the
-                # buffer, so the read returns completely.
+                # resolves it to avail_samp_per_chan, and the read must be
+                # told its count up front so the array handed to DAQmx can
+                # be shaped (chans, n) exactly (B30, B79).  With n =
+                # min(avail, block) the samples are already buffered, so
+                # the read returns completely.
                 read_count(min(avail, block), MAX_READ_TIMEOUT_S)
 
             # Final drain (the timing engine is stopped FIRST by

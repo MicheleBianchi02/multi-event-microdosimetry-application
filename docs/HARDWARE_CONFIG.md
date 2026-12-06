@@ -304,7 +304,7 @@ Shipped components:
 
 | Fragment | Provides |
 |---|---|
-| `device_pico2.json` | Raspberry Pi Pico 2 (firmware **PICO2DAQ 2.5, required**) — timing (int ≥ 5 µs, reset ≥ 5 µs, dt 1 µs…10 s), gain (3 pins: GP17/18/19), acquisition (1 channel, 12 bit, 0…3.3 V). Generator auto-selection: reset = 5 µs → the fixed-clock PIO generator (zero jitter, any dt, including markers mode with long integrations); otherwise dt ≤ 100 µs → the dt-scaled PIO, above → the software generator. |
+| `device_pico2.json` | Raspberry Pi Pico 2 (firmware **PICO2DAQ 2.8, required**) — timing (int ≥ 5 µs, reset ≥ 5 µs, dt 1 µs…10 s; ramp trigger / CONV_START on GP22), gain (3 pins: GP18/19/20), acquisition (1 channel, 12 bit, 0…3.3 V). Generator auto-selection: reset = 5 µs → the fixed-clock PIO generator (zero jitter, any dt, including markers mode with long integrations); otherwise dt ≤ 100 µs → the dt-scaled PIO, above → the software generator. |
 | `device_pic.json` | PIC — timing (no ramp sampling; reset ≤ 2 s: the reset phase spans a single timer period, by design), gain (1 pin), acquisition (2 channels, 12 bit, 0…5 V). |
 | `device_usb6451.json` | NI USB-6451 — acquisition only (DAQmx device `Dev1`): 2 simultaneous channels, 20 bit, ±0.2/±2.5/±5/±10 V (default ±5 V), clocked by the external CONV_START from the timing device. Combine with a timing µC (e.g. the Pico fragment without its acquisition block). |
 | `device_dummy_acquisition.json` | Virtual acquisition (`dummy_v1`): bench tests only, no data. |

@@ -232,7 +232,7 @@ disabled with an explanatory tooltip.
 > against a fake `nidaqmx` module; live validation needs the DAQmx runtime
 > and the card).
 
-> The Pico driver (`pico_serial_v1`) implements the **PICO2DAQ 2.5**
+> The Pico driver (`pico_serial_v1`) implements the **PICO2DAQ 2.8**
 > firmware protocol, documented in
 > [raspberry_copy/README.md](raspberry_copy/README.md) (commands, replies,
 > binary frame, end-of-stream marker, pin map, validated limits) — the same
@@ -589,7 +589,7 @@ severities in [BUG.md](BUG.md)):
   difference or moving linear fit), and the ensemble-averaged FFT with the
   across-window spread. Still open: validation with real hardware, and the
   in-app integration of that analysis.
-- **Device identity check**: *liveness done* — the PICO2DAQ 2.5 firmware's
+- **Device identity check**: *liveness done* — the PICO2DAQ 2.8 firmware's
   `V` handshake returns a unique per-board id and the driver verifies
   firmware + version + clock on every connect (wrong board, old firmware
   or bare Pico refuses the connection). Still open: matching the board id

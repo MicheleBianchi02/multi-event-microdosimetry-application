@@ -696,7 +696,13 @@ class DataModel:
         ch1_indices = ch1_indices[(ch1_indices >= 0) & (ch1_indices < num_bins)]
         ch2_indices = ch2_indices[(ch2_indices >= 0) & (ch2_indices < num_bins)]
 
+        # bincount without a fixed minlength allocates up to the highest
+        # index only: at 20 bit the fixed size would allocate and add a
+        # 2^20-element array per channel on every batch (the indices are
+        # < num_bins, so the slice always fits).
         if len(ch1_indices) > 0:
-            self.bar_data_ch1 += np.bincount(ch1_indices, minlength=num_bins)[:num_bins]
+            counts = np.bincount(ch1_indices)
+            self.bar_data_ch1[: counts.size] += counts
         if len(ch2_indices) > 0:
-            self.bar_data_ch2 += np.bincount(ch2_indices, minlength=num_bins)[:num_bins]
+            counts = np.bincount(ch2_indices)
+            self.bar_data_ch2[: counts.size] += counts

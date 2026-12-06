@@ -1,4 +1,4 @@
-# PICO2DAQ 2.5 — firmware internals and the `pico_serial_v1` driver
+# PICO2DAQ 2.8 — firmware internals and the `pico_serial_v1` driver
 
 This document describes **how the Pico 2 DAQ works internally** — the
 firmware's dual-core architecture, its timing engines and its electrical
@@ -6,17 +6,17 @@ interfaces — and then, in the same document, **the application driver**
 (`pico_serial_v1`, `hardware/pico/pico_daq.py`) that commands it: its exact
 timing mirror, its concurrency model and its error handling.
 
-- Firmware source: [v2.2/main.c](v2.2/main.c), [v2.2/ramp_control.pio](v2.2/ramp_control.pio),
-  [v2.2/ramp_fixed.pio](v2.2/ramp_fixed.pio), [v2.2/ramp_transient.pio](v2.2/ramp_transient.pio),
-  [v2.2/ramp_transient_reset.pio](v2.2/ramp_transient_reset.pio),
-  [v2.2/CMakeLists.txt](v2.2/CMakeLists.txt)
+- Firmware source: [v2.2/main.c](firmware/v2.2/main.c), [v2.2/ramp_control.pio](firmware/v2.2/ramp_control.pio),
+  [v2.2/ramp_fixed.pio](firmware/v2.2/ramp_fixed.pio), [v2.2/ramp_transient.pio](firmware/v2.2/ramp_transient.pio),
+  [v2.2/ramp_transient_reset.pio](firmware/v2.2/ramp_transient_reset.pio),
+  [v2.2/CMakeLists.txt](firmware/v2.2/CMakeLists.txt)
 - Protocol/pin-map quick reference: [README.md](README.md) (this file is the
   deep dive; the README stays the compact reference)
 - Driver source: `hardware/pico/pico_daq.py`; driver tests: `tests/test_pico_driver.py`
 
 ---
 
-## Part 1 — The firmware (PICO2DAQ 2.5)
+## Part 1 — The firmware (PICO2DAQ 2.8)
 
 ### 1.1 Platform and build
 
@@ -279,15 +279,19 @@ These bounds must be mirrored by the driver's `HARDWARE_LIMITS` (they are).
 
 ### 1.5 Electrical interfaces
 
-All GPIO is 3.3 V logic (RP2350). "GPxx" is the GPIO number, not the header
-pad position (see the README's pin-map note).
+All GPIO is 3.3 V logic (RP2350), at the pad-default **4 mA** drive
+strength — see the README's drive-strength note (no per-pin maximum current
+is specified; do not load a pin beyond its drive strength). "GPxx" is the
+GPIO number, not the header pad position (see the README's pin-map note).
 
 | GPIO | Direction | Function | Idle level |
 |---|---|---|---|
 | GP14 | out (SIO/PIO side-set) | Integrator reset — **1 = integrate, 0 = reset** | LOW (capacitor discharged) |
-| GP15 | out (SIO/PIO set) | CONV_START — external conversion trigger / ramp sampling clock, **rising-edge** active, 50 % duty in ramp mode | LOW |
+| GP15 | — | Unused since 2.7 (was CONV_START before the pin move) | — |
+| GP17 | — | Unused since 2.8 (was CONV_START in 2.7; the bench board's pad stopped driving low after a ~10 mA load) | — |
+| GP22 | out (SIO/PIO set) | CONV_START — external conversion trigger / ramp sampling clock, **rising-edge** active, 50 % duty in ramp mode (2.8: moved from GP17) | LOW |
 | GP16 | out | Event mode: **0 = ME, 1 = SE** (the line is owned by the gain role) | LOW (ME) |
-| GP17–GP19 | out | Capacitor bank bits 0–2 (gain role; driven as a 3-bit group by `C b0b1b2`) | 000 |
+| GP18–GP20 | out | Capacitor bank bits 0–2 (gain role; driven as a 3-bit group by `C b0b1b2`; 2.7: moved from GP17–GP19) | 000 |
 | GP26 | in (ADC0) | Channel-1 analog input, 12-bit, **fixed 0…3.3 V span** (bare ADC pin, no front-end scaler) | — |
 | USB | CDC-ACM | Command/reply channel and (no-ramp) binary data stream; baud rate setting is irrelevant | — |
 
@@ -350,7 +354,7 @@ HARDWARE_LIMITS = TimingCapability(
     period_us           = None,                        # derived: int + reset
     ramp_sampling       = supported, dt bounds(1, 10_000_000, 1),
 )
-GAIN_MAX_PINS = 3          # 'C' carries three bits (GP17..19 in mask order)
+GAIN_MAX_PINS = 3          # 'C' carries three bits (GP18..20 in mask order)
 ADC_BITS = 12
 ADC_NATIVE_RANGE = 0.0 … 3.3 V
 SUPPORTS_RAMP_WHILE_ACQUIRING = False   # one ADC: triggers and sampling
@@ -386,7 +390,7 @@ removed; 2.2 is required.
 
 | Interface method | Firmware exchange | Notes |
 |---|---|---|
-| `set_gpio_mask([b0,b1,b2])` | `C b0b1b2` → `D` | mask order = config pin order = GP17, GP18, GP19; wrong length rejected before any traffic |
+| `set_gpio_mask([b0,b1,b2])` | `C b0b1b2` → `D` | mask order = config pin order = GP18, GP19, GP20; wrong length rejected before any traffic |
 | `set_event_mode(se)` | `RS` (SE) / `RM` (ME) → `D` | the SE/ME line belongs to the gain role |
 | `configure_noramp(int, reset)` | `XN` then `T int,reset` → `D` | validates limits; ignores a `period_us` argument (the firmware derives the period) |
 | `calculate_actual_timing(...)` | **no traffic** | pure mirror: `floor(us · 150)/150` µs per time, period = int + reset, freq = 1/period |
@@ -510,7 +514,7 @@ the run through `start_timing()` instead of `start_measurement()`:
 ### 2.8 End-to-end sequence for an all-Pico measurement
 
 ```
-connect()                 V → "V PICO2DAQ 2.5 <id> 150"        (liveness gate)
+connect()                 V → "V PICO2DAQ 2.8 <id> 150"        (liveness gate)
 set_mode(True)            –           (no-op: always start/stop)
 set_channels(True/False)  –           (no-op: single ADC)
 set_gpio_mask([...])      C b0b1b2 → D                          (gain)

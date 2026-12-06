@@ -1,0 +1,15 @@
+{
+    "versions": {
+        "app_version": "3.0"
+    },
+    "experimental_setup": {
+        "facility": "lab",
+        "beam_type": "lab",
+        "particle": "",
+        "shift_note": ""
+    },
+    "hardware": {
+        "config_file": "hardware_config.json",
+        "config_sha256": "082575d4d9bb1870acc2bce7a73f53d71ebfafb13fb5ccf258afaa11f5b59d8b"
+    }
+}

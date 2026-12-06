@@ -1,0 +1,21 @@
+{
+  "format": "atomiqa-ramp-index/1",
+  "measurement_uuid": "de5efe13a9b3474996f4464b7725c99e",
+  "timing_mode": "ramp",
+  "ramp_dt_s": 1.0000260416666666e-05,
+  "period_s": 0.0010600276041666666,
+  "samples_per_window": 101,
+  "state": 1,
+  "error": null,
+  "channels": {
+    "ch1": {
+      "file": ".active_run.ramp.ch1.bin",
+      "samples": 9683,
+      "sha256_data": "4b240ebb08ce7a7180e2887f2434c4f1f4ec4f53ff1e3ab7a473be60102ca39e",
+      "dropped_blocks": 0,
+      "gaps": [],
+      "windows_completed": 95,
+      "window_pairs_dropped": 0
+    }
+  }
+}

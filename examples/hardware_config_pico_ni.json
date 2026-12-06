@@ -4,12 +4,12 @@
         "pico_1": {
             "name": "Pico 2 \u2014 timing + gain",
             "driver": "pico_serial_v1",
-            "firmware_version": "2.5",
+            "firmware_version": "2.8",
             "connection": {
                 "type": "serial",
                 "baud_rate": 115200
             },
-            "note": "Firmware PICO2DAQ 2.5. Generates the timing (integration/reset, ramp triggers on GP15 -> CONV_START) and switches the capacitors. No port here: auto-connect opens /dev/atomiqa/pico_1 (udev rule).",
+            "note": "Firmware PICO2DAQ 2.8. Generates the timing (integration/reset, ramp triggers on GP22 -> CONV_START) and switches the capacitors. No port here: auto-connect opens /dev/atomiqa/pico_1 (udev rule).",
             "capabilities": {
                 "timing": {
                     "integration_time_us": {
@@ -34,9 +34,9 @@
                 },
                 "gain": {
                     "pins": [
-                        17,
                         18,
-                        19
+                        19,
+                        20
                     ],
                     "note": "Same 3 pins routed to both boards (ganged gains)."
                 }
@@ -134,25 +134,25 @@
     "connections": [
         {
             "device": "pico_1",
-            "pin": 17,
+            "pin": 18,
             "circuit": "board_ch1",
             "capacitor": "c100"
         },
         {
             "device": "pico_1",
-            "pin": 18,
+            "pin": 19,
             "circuit": "board_ch1",
             "capacitor": "c560"
         },
         {
             "device": "pico_1",
-            "pin": 19,
+            "pin": 20,
             "circuit": "board_ch1",
             "capacitor": "c3300"
         },
         {
             "device": "pico_1",
-            "pin": 17,
+            "pin": 18,
             "circuit": "board_ch2",
             "capacitor": "c100"
         }

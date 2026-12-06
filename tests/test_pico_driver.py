@@ -945,7 +945,7 @@ def test_shipped_uf2_loads_every_pio_program():
 
     uf2 = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "docs", "PICO", "v2.2", "pico2_daq_firmware.uf2",
+        "docs", "PICO", "firmware", "v2.2", "pico2_daq_firmware.uf2",
     )
     if not os.path.exists(uf2):
         pytest.skip("firmware image not built")

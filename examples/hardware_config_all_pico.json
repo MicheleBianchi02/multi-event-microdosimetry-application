@@ -4,12 +4,12 @@
         "pico_1": {
             "name": "Pico 2 \u2014 all roles",
             "driver": "pico_serial_v1",
-            "firmware_version": "2.5",
+            "firmware_version": "2.8",
             "connection": {
                 "type": "serial",
                 "baud_rate": 115200
             },
-            "note": "Firmware PICO2DAQ 2.5. No port here: auto-connect opens /dev/atomiqa/pico_1, the udev rule (SYMLINK+=\"atomiqa/pico_1\") creates it. Pin map: GP14 reset, GP15 ramp trigger, GP16 event mode, GP17-19 capacitor bits, GP26 ADC (0-3.3 V).",
+            "note": "Firmware PICO2DAQ 2.8. No port here: auto-connect opens /dev/atomiqa/pico_1, the udev rule (SYMLINK+=\"atomiqa/pico_1\") creates it. Pin map: GP14 reset, GP22 ramp trigger (GP17 unused), GP16 event mode, GP18-20 capacitor bits, GP26 ADC (0-3.3 V).",
             "capabilities": {
                 "timing": {
                     "integration_time_us": {
@@ -34,9 +34,9 @@
                 },
                 "gain": {
                     "pins": [
-                        17,
                         18,
-                        19
+                        19,
+                        20
                     ],
                     "note": "Same 3 pins routed to both boards (ganged gains)."
                 },
@@ -103,19 +103,19 @@
     "connections": [
         {
             "device": "pico_1",
-            "pin": 17,
+            "pin": 18,
             "circuit": "board_ch1",
             "capacitor": "c100"
         },
         {
             "device": "pico_1",
-            "pin": 18,
+            "pin": 19,
             "circuit": "board_ch1",
             "capacitor": "c560"
         },
         {
             "device": "pico_1",
-            "pin": 19,
+            "pin": 20,
             "circuit": "board_ch1",
             "capacitor": "c3300"
         }

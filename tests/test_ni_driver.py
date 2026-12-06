@@ -106,13 +106,20 @@ class FakeReader:
     `timeout` and on expiry raise DaqReadError carrying the partial count,
     with the transferred samples already written into the caller's array.
     `script` entries are exception instances (raised on pull) or
-    (nchannels, nsamples) volts arrays moved into the buffer."""
+    (nchannels, nsamples) volts arrays moved into the buffer.
+
+    The samples land in the caller's MEMORY the way the card writes it
+    (`_pack`): by channel, packed from the first element, whatever the
+    array's 2-D shape — an idealized `data[:, :n]` write hid B79.  A read
+    never transfers more per channel than was requested.  ``visible_cap``
+    bounds what avail_samp_per_chan reports, to force short reads."""
 
     READ_ALL = -1  # nidaqmx.constants.READ_ALL_AVAILABLE
     script = []
     _buffered = []
     _lock = threading.Lock()
     requested_counts = []  # every count the driver asked to read
+    visible_cap = None     # max samples avail_samp_per_chan ever reports
 
     def __init__(self, task_in_stream):
         self._task = task_in_stream
@@ -131,6 +138,7 @@ class FakeReader:
         cls.script = []
         cls._buffered = []
         cls.requested_counts = []
+        cls.visible_cap = None
 
     @classmethod
     def _pull_script(cls):
@@ -143,7 +151,8 @@ class FakeReader:
 
     @classmethod
     def _available(cls):
-        return sum(entry.shape[1] for entry in cls._buffered)
+        total = sum(entry.shape[1] for entry in cls._buffered)
+        return total if cls.visible_cap is None else min(total, cls.visible_cap)
 
     def _verify_array(self, data, count):
         if not self._verify_array_shape:
@@ -153,6 +162,16 @@ class FakeReader:
             raise FakeDaqError(
                 f"array shaped {data.shape}, required {required}", -200279
             )
+
+    @staticmethod
+    def _pack(data, out):
+        """Lay `out` (channels, k) into the caller's array like DAQmx does
+        (nidaqmx 1.6.0 read_analog_f64: the array's raw pointer,
+        arraySizeInSamples = array.size, FillMode.GROUP_BY_CHANNEL):
+        channel 0's k samples from the FIRST element, then channel 1's —
+        the card knows nothing of a 2-D row stride.  Rows and channels
+        coincide only when the array is shaped exactly (channels, k)."""
+        data.flat[: out.size] = out.reshape(-1)
 
     def _assemble(self, data, want):
         out = np.empty((data.shape[0], want), dtype=float)
@@ -168,7 +187,7 @@ class FakeReader:
             else:
                 with self._lock:
                     self._buffered.pop(0)
-        data[:, :want] = out
+        self._pack(data, out)
         return want
 
     def read_many_sample(self, data, number_of_samples_per_channel, timeout=10.0):
@@ -176,11 +195,14 @@ class FakeReader:
         try:
             return self._read_impl(data, number_of_samples_per_channel, timeout)
         except FakeDaqReadError as exc:
-            partial = exc.samps_per_chan_read
+            # a read never transfers more per channel than was requested
+            partial = min(exc.samps_per_chan_read, number_of_samples_per_channel)
             if partial:
                 # the real DAQmx call transfers the samples into the
                 # caller's array before returning the error
-                data[:, :partial] = -5.0
+                self._pack(data, np.full((data.shape[0], partial), -5.0))
+            if partial != exc.samps_per_chan_read:
+                raise FakeDaqReadError(str(exc), exc.error_code, partial) from None
             raise
 
     def _read_impl(self, data, number_of_samples_per_channel, timeout=10.0):
@@ -626,32 +648,119 @@ def test_partial_timeout_delivers_transferred_samples(fake_nidaqmx):
     """B31 pin: a read timeout that already transferred samples into the
     buffer (and removed them from the device buffer) must deliver them —
     otherwise the sink counters do not advance and every subsequent
-    window is silently misaligned."""
+    window is silently misaligned.  The partial is packed by the count
+    actually READ (B79): every channel gets its own transferred samples."""
     driver = make_driver()
     sink = StubSink()
     block = driver._block_size(1e6)
 
-    FakeReader.script = [
-        # a hiccup: the read transferred 2 samples then timed out — the
-        # fake fills the caller's buffer with zeros for the partial (as
-        # the real DAQmx call does) and raises with the count
-        FakeDaqReadError("partial", READ_TIMEOUT_CODE, 2),
-        np.stack([
-            np.full(block, 5.0),
-            np.full(block, 5.0),
-        ]),
-    ]
+    # samples are waiting, so the first read asks for a full block; the
+    # hiccup transfers 2 of them (-5 V -> count 0) and then times out
+    FakeReader._buffered = [np.stack([np.full(block, 5.0), np.full(block, 5.0)])]
+    FakeReader.script = [FakeDaqReadError("partial", READ_TIMEOUT_CODE, 2)]
     assert driver.start_measurement(make_session(), None, ramp_sink=sink)
     assert _wait_for(lambda: sink.total(0) == 2 + block)
     assert driver.stop_measurement() is True
     assert driver._error is False
 
-    # counters advanced across the partial: contiguous 2 + block samples
-    ch1 = sink.received(0)
-    assert len(ch1) == 2 + block
-    assert ch1[:2].tolist() == [0, 0]          # the transferred partial
-    assert (ch1[2:] == 1048575).all()          # +5 V block after it
-    assert sink.gaps == []                     # no gap needed: contiguous
+    # counters advanced across the partial on BOTH channels: contiguous
+    # 2 + block samples each, the partial first, the +5 V block after it
+    for channel in (0, 1):
+        counts = sink.received(channel)
+        assert len(counts) == 2 + block
+        assert counts[:2].tolist() == [0, 0]          # the transferred partial
+        assert (counts[2:] == 1048575).all()          # +5 V block after it
+    assert sink.gaps == []                            # no gap needed: contiguous
+
+
+# ------------------------------------------- B79: channels vs. card memory
+
+def _counts(volts):
+    """volts -> zero-based 20-bit counts over [-5, +5], like the driver."""
+    return np.rint((volts + 5.0) * (2**20 - 1) / 10.0).astype(np.uint32)
+
+
+@pytest.mark.parametrize("cap", [1, 7, 250])
+def test_short_reads_keep_the_channels_apart(fake_nidaqmx, cap):
+    """B79 regression.  The card packs a read by channel from the first
+    element of the array it is handed (GROUP_BY_CHANNEL) and ignores any
+    2-D stride: read into an oversized (chans, block) buffer, a read
+    shorter than the block puts channel 1 where row 0's tail is and never
+    touches row 1 — channel 0 right, every other channel a flat line at
+    whatever the buffer held.  cap = 1 is the armed-but-no-edges read and
+    markers mode, 250 a USB delivery at 1 MS/s.  Whatever the read size,
+    each channel must receive exactly its own samples."""
+    driver = make_driver()
+    driver.set_input_range(-5.0, 5.0)
+    sink = StubSink()
+    block = driver._block_size(1e6)          # 20000 at 1 MS/s
+    n = block + 12345                        # not a multiple of the read size
+    ch1_ramp = np.linspace(-1.0, 1.0, n)
+    ch2_ramp = np.linspace(3.0, 4.0, n)
+    FakeReader.script = [np.stack([ch1_ramp, ch2_ramp])]
+    # every look at the buffer reports at most `cap` samples
+    FakeReader.visible_cap = cap
+    assert driver.start_measurement(make_session(), None, ramp_sink=sink)
+    assert _wait_for(lambda: sink.total(0) == n and sink.total(1) == n, timeout=10)
+    FakeReader.visible_cap = None
+    assert driver.stop_measurement() is True
+    assert driver._error is False
+
+    assert max(FakeReader.requested_counts) < block     # never a full block
+    assert np.array_equal(sink.received(0), _counts(ch1_ramp))
+    assert np.array_equal(sink.received(1), _counts(ch2_ramp))
+
+
+def test_ch1_streams_when_ch2_is_listed_first_in_the_config(fake_nidaqmx):
+    """The bench config that exposed B79 lists ch2 before ch1, so ch2 is
+    task channel 0 and ch1 the one an oversized buffer never wrote: CH2
+    showed its ramp and CH1 a flat mid-scale line, whichever terminal each
+    channel was given (swapping adc_input does not change the order)."""
+    driver = make_driver(plan=(("ch2", "differential", "AI1"),
+                               ("ch1", "differential", "AI6")))
+    driver.set_input_range(-5.0, 5.0)
+    sink = StubSink()
+    n = 5000
+    ai1 = np.linspace(0.0, 1.0, n)            # ch2
+    ai6 = np.linspace(-2.0, -1.0, n)          # ch1
+    FakeReader.script = [np.stack([ai1, ai6])]    # task channel order
+    FakeReader.visible_cap = 300
+    assert driver.start_measurement(make_session(), None, ramp_sink=sink)
+    assert _wait_for(lambda: sink.total(0) == n and sink.total(1) == n)
+    FakeReader.visible_cap = None
+    assert driver.stop_measurement() is True
+
+    # sink index 0 is ch1 (the ai6 row), index 1 is ch2 (the ai1 row)
+    assert np.array_equal(sink.received(0), _counts(ai6))
+    assert np.array_equal(sink.received(1), _counts(ai1))
+
+
+def test_mixed_read_sizes_at_low_rate_keep_the_channels_apart(fake_nidaqmx):
+    """Long-integration-time regime: a slow dt shrinks the block (20 at
+    dt = 1 ms), so one run mixes full reads, short reads and the one-sample
+    no-edges wait — each packed by its own count.  Deliveries trickle in
+    while the reader runs; whatever the split, both channels stay exact."""
+    driver = make_driver()
+    driver.set_input_range(-5.0, 5.0)
+    sink = StubSink()
+    session = make_session(ramp_dt_s=1e-3, int_time=1.0, reset_time=0.005,
+                           period_s=1.005)
+    assert driver._block_size(driver._expected_rate_hz(session)) == 20
+    n, delivery = 2000, 37
+    ch1_ramp = np.linspace(-1.0, 1.0, n)
+    ch2_ramp = np.linspace(3.0, 4.0, n)
+    FakeReader.script = []
+    assert driver.start_measurement(session, None, ramp_sink=sink)
+    for s in range(0, n, delivery):
+        m = min(delivery, n - s)
+        FakeReader.script.append(np.stack([ch1_ramp[s:s + m], ch2_ramp[s:s + m]]))
+        time.sleep(0.002)
+    assert _wait_for(lambda: sink.total(0) == n and sink.total(1) == n, timeout=10)
+    assert driver.stop_measurement() is True
+    assert driver._error is False
+
+    assert np.array_equal(sink.received(0), _counts(ch1_ramp))
+    assert np.array_equal(sink.received(1), _counts(ch2_ramp))
 
 
 def test_single_channel_plan_streams_one_channel(fake_nidaqmx):

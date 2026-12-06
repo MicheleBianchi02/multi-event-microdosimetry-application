@@ -37,10 +37,59 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from core.constants import DEFAULT_ADC_BITS
 from views.fft_analysis_dialog import FFTAnalysisDialog
 from views.info_dialog import InfoDialog
 
 logger = logging.getLogger(__name__)
+
+# Histogram (MCA) display, in the style of the live ramp CDS histogram: the
+# bars group 2^b adjacent LSB bins of the model's full-resolution histogram
+# (b chosen by the user: the "Bin width" selector), and only the occupied
+# span is drawn.  Safety cap on the drawn bars, like the CDS histogram — an
+# unbounded filled bar graph eventually crashes the raster engine: a wider
+# spectrum groups to the next power of two.
+MCA_HIST_MAX_BARS = 8192
+MCA_HIST_MIN_BARS = 16        # coarsest selectable width: 2^(bits-4) LSB
+
+
+def _mca_hist_bars(
+    bar: np.ndarray, group_lsb: int = 1, max_bars: int = MCA_HIST_MAX_BARS
+) -> tuple[int, np.ndarray, int]:
+    """Group a full-resolution ADC histogram into display bars of 2^b LSB.
+
+    ``bar`` holds one bin per ADC count (the model's incremental
+    histogram).  Each bar sums ``group_lsb`` adjacent bins, aligned to the
+    multiples of ``group_lsb`` — the same LSB-quantized bin width as the
+    live ramp CDS histogram — and only the occupied span is returned
+    (leading/trailing empty bars are not drawn).  When that span holds
+    more than ``max_bars`` bars the grouping is coarsened to the next
+    power of two.  Returns (start_bin, counts, group): bar ``i`` covers
+    the native bins ``[start_bin + i*group, start_bin + (i+1)*group)``."""
+    bar = np.asarray(bar)
+    # the alignment claim needs a power of two: round a foreign value up
+    group = 1 << max(0, int(group_lsb or 1) - 1).bit_length()
+    empty = np.zeros(0, dtype=np.int64)
+    nonzero = bar != 0
+    if not nonzero.any():
+        return 0, empty, group
+    first = int(np.argmax(nonzero))
+    last = int(bar.size - np.argmax(nonzero[::-1]))   # exclusive
+
+    def n_bars(g: int) -> int:
+        return -(-last // g) - first // g
+
+    while group < bar.size and n_bars(group) > max_bars:
+        group *= 2
+    lo, hi = first // group, -(-last // group)        # aligned bar range
+    n = hi - lo
+    segment = bar[lo * group : hi * group]
+    if segment.size < n * group:                      # partial tail bar
+        segment = np.concatenate(
+            [segment, np.zeros(n * group - segment.size, dtype=bar.dtype)]
+        )
+    return lo * group, segment.reshape(n, group).sum(axis=1), group
+
 
 # TODO: Aggiungere tab dove si mostrano piu spettri sovrapposti. Utile per confrontare
 # diverse misure oppure visualizzare simulazioni
@@ -160,41 +209,30 @@ class RunningWindow(QWidget):
         one count below the histogram bin count."""
         return self.num_bins - 1
 
-    # Display cap for the MCA histogram.  The model keeps the full 2^bits
-    # resolution, but a 20-bit digitizer would feed the plot >1e6 points
-    # per curve on EVERY dashboard refresh — extreme lag, and the
-    # million-vertex filled step polygons eventually crash Qt's raster
-    # engine silently (no Python exception, no log).  Rebin for display:
-    # MCA_DISPLAY_BINS aggregated native bins per drawn bin (power of two,
-    # so the x axis stays an exact counts scale).
-    MCA_DISPLAY_BINS = 8192
-
-    @property
-    def mca_rebin(self) -> int:
-        """Native bins aggregated into one displayed MCA bin."""
-        return max(1, self.num_bins // self.MCA_DISPLAY_BINS)
-
-    @property
-    def mca_display_bins(self) -> int:
-        return self.num_bins // self.mca_rebin
-
-    def _rebin_mca(self, bar):
-        """Aggregate full-resolution histogram bins for display (sum)."""
-        r = self.mca_rebin
-        if r == 1:
-            return bar
-        return bar.astype(np.int64).reshape(-1, r).sum(axis=1)
-
     def _sync_mca_geometry(self, *_args):
-        """Rebuild the MCA curves when the bin count changed after the plot
-        items were created (keep x axis and curve length consistent)."""
-        if getattr(self, "mca_item_ch1", None) is None:
+        """Rebuild the histogram's bin-width choices when the ADC depth
+        changed (config applied, archive loaded): the selectable widths
+        depend on it.  A width the new depth does not offer falls back to
+        the coarsest one; the bars themselves follow at the next show_mc()."""
+        bits = int(getattr(self.session, "adc_bits", DEFAULT_ADC_BITS))
+        if bits == self._mca_choices_bits:
             return
-        if len(self.mca_x_axis) == self.mca_display_bins + 1:
-            return
-        self.mca_x_axis = np.arange(self.mca_display_bins + 1) * self.mca_rebin
-        self.mca_item_ch1.setData(self.mca_x_axis, np.zeros(self.mca_display_bins))
-        self.mca_item_ch2.setData(self.mca_x_axis, np.zeros(self.mca_display_bins))
+        self._mca_choices_bits = bits
+        combo = self.mca_bin_combo
+        chosen = combo.currentData()
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            # 2^b LSB from 1 LSB up to the width leaving MCA_HIST_MIN_BARS
+            # bars over the full scale
+            max_b = max(0, bits - (MCA_HIST_MIN_BARS.bit_length() - 1))
+            for b in range(max_b + 1):
+                combo.addItem(f"2^{b} LSB" + (" (1 LSB)" if b == 0 else ""), b)
+            combo.setCurrentIndex(
+                max(0, combo.findData(min(chosen or 0, max_b)))
+            )
+        finally:
+            combo.blockSignals(False)
 
     def clear_plot(self):
         """Clears the underlying data model and refreshes the plots/dashboard to wipe previous state."""
@@ -432,6 +470,30 @@ class RunningWindow(QWidget):
         mw_layout.addWidget(self.n_point_moving_line)
         self.moving_widget.setVisible(False)
 
+        # Histogram bin width, shown with the histogram like the window
+        # controls with the time chart: 2^b LSB per bar, the same selector
+        # as the live ramp CDS histogram.  Display-only — the model keeps
+        # the full-resolution histogram, so the choice never costs data.
+        self.mca_widget = QWidget()
+        bw_layout = QHBoxLayout(self.mca_widget)
+        bw_layout.setContentsMargins(0, 0, 0, 0)
+        bw_layout.addWidget(QLabel("Bin width:"))
+
+        self.mca_bin_combo = QComboBox()
+        self.mca_bin_combo.setToolTip(
+            "Histogram bar width in LSB.  2^0 = 1 LSB is the ADC resolution; "
+            "coarser bars only change the display.  A spectrum wider than "
+            f"{MCA_HIST_MAX_BARS} bars is grouped further (shown beside)."
+        )
+        self.mca_bin_combo.currentIndexChanged.connect(self.on_mca_bin_width_change)
+        bw_layout.addWidget(self.mca_bin_combo)
+
+        self.mca_bin_info = QLabel()
+        bw_layout.addWidget(self.mca_bin_info)
+        self.mca_widget.setVisible(False)
+        self._mca_choices_bits = None
+        self._sync_mca_geometry()
+
         self.chart_time_mode_box = QComboBox()
         self.chart_time_mode_box.addItems(["Moving Window", "Full History"])
         self.chart_time_mode_box.currentIndexChanged.connect(
@@ -461,6 +523,8 @@ class RunningWindow(QWidget):
         cc_layout.addSpacing(10)
         cc_layout.addWidget(self.view_hist_btn)
         cc_layout.addWidget(self.view_time_btn)
+        cc_layout.addSpacing(10)
+        cc_layout.addWidget(self.mca_widget)
         cc_layout.addSpacing(20)
         cc_layout.addWidget(self.chart_time_mode_box)
         cc_layout.addWidget(self.moving_widget)
@@ -564,23 +628,21 @@ class RunningWindow(QWidget):
                 self.view_time_btn.setChecked(True)
 
     def init_plot_items(self):
-        self.mca_x_axis = np.arange(self.mca_display_bins + 1) * self.mca_rebin
-        self.mca_item_ch1 = pg.PlotCurveItem(
-            self.mca_x_axis,
-            np.zeros(self.mca_display_bins),
-            pen=pg.mkPen(color="#0078d7", width=2),
+        # The histogram is a bar graph in the style of the live ramp CDS
+        # histogram (bars of 2^b LSB, see show_mc), drawn by pyqtgraph in
+        # one batched call.  (The filled step curve it replaces cost a
+        # polygon fill per 50 vertices and per channel on every repaint.)
+        # No pen: an outline would force the slow one-rect-at-a-time path.
+        self.mca_item_ch1 = pg.BarGraphItem(
+            x0=[], x1=[], height=[],
             brush=pg.mkBrush(color="#0078d7"),
-            stepMode=True,
-            fillLevel=0,
+            pen=None,
             name="CH 1",
         )
-        self.mca_item_ch2 = pg.PlotCurveItem(
-            self.mca_x_axis,
-            np.zeros(self.mca_display_bins),
-            pen=pg.mkPen(color="#d9534f", width=2),
+        self.mca_item_ch2 = pg.BarGraphItem(
+            x0=[], x1=[], height=[],
             brush=pg.mkBrush(color="#d9534f"),
-            stepMode=True,
-            fillLevel=0,
+            pen=None,
             name="CH 2",
         )
 
@@ -1449,6 +1511,7 @@ class RunningWindow(QWidget):
             self.safeRemove(self.stop_line_item_ch2)
 
         self.chart_time_mode_box.setVisible(False)
+        self.mca_widget.setVisible(self.central_widget_type == "plot")
         for region in self.time_roi_regions.values():
             region.setVisible(False)
         for regions in self.channel_roi_regions.values():
@@ -1485,6 +1548,7 @@ class RunningWindow(QWidget):
         updated, therefore hidden lines will remain hidden."""
         is_plot = self.central_widget_type == "plot"
         self.chart_time_mode_box.setVisible(is_plot)
+        self.mca_widget.setVisible(False)
         for region in self.time_roi_regions.values():
             if getattr(region, "_user_visible", True):
                 region.setVisible(is_plot)
@@ -1662,55 +1726,68 @@ class RunningWindow(QWidget):
 
     def show_mc(self):
         self._sync_mca_geometry()
-        # Rebin BEFORE the log: the displayed bin is the SUM of its native
-        # bins (log-of-sum, not sum-of-logs).
-        ch1_linear = self._rebin_mca(self.data_model.bar_data_ch1)
-        ch2_linear = self._rebin_mca(self.data_model.bar_data_ch2)
-        if self.show_plt_log_y.isChecked():
-            ch1_log = ch1_linear.astype(float)
-            ch2_log = ch2_linear.astype(float)
+        # Bars of 2^b LSB over the occupied span; the log scale applies to
+        # the SUM of the grouped bins (log-of-sum, not sum-of-logs)
+        group_lsb = 2 ** (self.mca_bin_combo.currentData() or 0)
+        ch1 = _mca_hist_bars(self.data_model.bar_data_ch1, group_lsb)
+        ch2 = _mca_hist_bars(self.data_model.bar_data_ch2, group_lsb)
+        self._show_mca_bin_width(group_lsb, ch1, ch2)
 
-            # Use manual log10 scaling to avoid pyqtgraph's native LogMode bugs with stepMode
-            ch1_log = np.log10(np.where(ch1_log > 0, ch1_log, 1))
-            ch2_log = np.log10(np.where(ch2_log > 0, ch2_log, 1))
+        log_scale = self.show_plt_log_y.isChecked()
+        self.plot_widget.setLogMode(False, False)
+        if self.chart_type == "mc":
+            self.plot_widget.setLabel(
+                "left", "Log10(Counts)" if log_scale else "Counts"
+            )
 
-            self.plot_widget.setLogMode(False, False)
-            if self.chart_type == "mc":
-                self.plot_widget.setLabel("left", "Log10(Counts)")
-            self.mca_item_ch1.setFillLevel(0)
-            self.mca_item_ch2.setFillLevel(0)
-
-        else:
-            ch1_log = ch1_linear
-            ch2_log = ch2_linear
-            self.plot_widget.setLogMode(False, False)
-            if self.chart_type == "mc":
-                self.plot_widget.setLabel("left", "Counts")
-            self.mca_item_ch1.setFillLevel(0)
-            self.mca_item_ch2.setFillLevel(0)
-
-        if self.setting_tab.show_type == self.setting_tab.CHANNEL:
-            self.mca_item_ch1.setData(self.mca_x_axis, ch1_log)
-            self.mca_item_ch2.setData(self.mca_x_axis, ch2_log)
-        elif self.setting_tab.show_type == self.setting_tab.CHARGE:
-            max_charge_ch1 = (
+        # counts -> unit of the x axis (Channel mode draws raw counts)
+        if self.setting_tab.show_type == self.setting_tab.CHARGE:
+            per_count_ch1 = (
                 self.session.capacitance_pf_ch1 * self.setting_tab.adc_range
-            )
-            max_charge_ch2 = (
+            ) / self.counts_full_scale
+            per_count_ch2 = (
                 self.session.capacitance_pf_ch2 * self.setting_tab.adc_range
-            )
-            self.mca_item_ch1.setData(
-                self.mca_x_axis / self.counts_full_scale * max_charge_ch1, ch1_log
-            )
-            self.mca_item_ch2.setData(
-                self.mca_x_axis / self.counts_full_scale * max_charge_ch2, ch2_log
-            )
+            ) / self.counts_full_scale
         elif self.setting_tab.show_type == self.setting_tab.VOLTAGE:
-            voltage_x = (
-                self.mca_x_axis / self.counts_full_scale * self.setting_tab.adc_range
-            )
-            self.mca_item_ch1.setData(voltage_x, ch1_log)
-            self.mca_item_ch2.setData(voltage_x, ch2_log)
+            per_count_ch1 = self.setting_tab.adc_range / self.counts_full_scale
+            per_count_ch2 = per_count_ch1
+        else:
+            per_count_ch1 = per_count_ch2 = 1.0
+
+        self._set_mca_bars(self.mca_item_ch1, ch1, per_count_ch1, log_scale)
+        self._set_mca_bars(self.mca_item_ch2, ch2, per_count_ch2, log_scale)
+
+    @staticmethod
+    def _set_mca_bars(item, bars: tuple, per_count: float, log_scale: bool):
+        """Feed one channel's grouped histogram — (start_bin, counts,
+        group) from _mca_hist_bars — to its bar item, the edges scaled by
+        ``per_count``."""
+        start_bin, counts, group = bars
+        if log_scale:
+            counts = np.log10(np.where(counts > 0, counts, 1))
+        x0 = (start_bin + np.arange(counts.size, dtype=np.float64) * group) * per_count
+        item.setOpts(x0=x0, x1=x0 + group * per_count, height=counts)
+
+    def _clear_mca(self):
+        empty = np.zeros(0, dtype=np.int64)
+        for item in (self.mca_item_ch1, self.mca_item_ch2):
+            self._set_mca_bars(item, (0, empty, 1), 1.0, False)
+
+    def _show_mca_bin_width(self, group_lsb: int, ch1: tuple, ch2: tuple):
+        """Bar count beside the selector — and the width actually drawn
+        when the bar cap grouped a wide spectrum further than requested."""
+        group = max(ch1[2], ch2[2])
+        n_bars = max(ch1[1].size, ch2[1].size)
+        if group > group_lsb:
+            text = f"{n_bars} bars (auto 2^{group.bit_length() - 1} LSB)"
+        else:
+            text = f"{n_bars} bars"
+        self.mca_bin_info.setText(text)
+
+    def on_mca_bin_width_change(self):
+        """Display-only rebinning of the histogram (no data is touched)."""
+        if self.chart_type == "mc":
+            self.show_mc()
 
     def show_time(self):
         if self.time_chart_type == "all":
@@ -2055,6 +2132,7 @@ class RunningWindow(QWidget):
         self.central_widget_type = "result"
 
         self.chart_time_mode_box.setVisible(False)
+        self.mca_widget.setVisible(False)
         for region in self.time_roi_regions.values():
             region.setVisible(False)
         self.moving_widget.setVisible(False)
@@ -2126,8 +2204,7 @@ class RunningWindow(QWidget):
             self.update_view_buttons()
             self.init_time_chart()
             self.init_mc_chart()
-            self.mca_item_ch1.clear()
-            self.mca_item_ch2.clear()
+            self._clear_mca()
             self.line_item_ch1.clear()
             self.line_item_ch2.clear()
             for r in range(2):

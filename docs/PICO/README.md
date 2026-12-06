@@ -1,4 +1,4 @@
-# ATOMIQA — Pico 2 DAQ firmware (PICO2DAQ 2.5)
+# ATOMIQA — Pico 2 DAQ firmware (PICO2DAQ 2.8)
 
 Firmware for the Raspberry Pi **Pico 2** (RP2350 / Cortex-M33) that acts as the
 timing controller, gain controller and ADC readout of the ATOMIQA
@@ -12,23 +12,33 @@ engine with interrupts disabled, strictly from SRAM.
 
 GPIO number vs physical pin: "GPxx" is the GPIO the firmware drives, NOT
 the pad position on the header. The pads are silkscreen-labeled with their
-GP names on the underside of the board — follow those labels (e.g. GP17 is
-the pad printed "GP17", the second pad above the GP16 bottom-right corner).
+GP names on the underside of the board — follow those labels (e.g. GP22 is
+the pad printed "GP22", directly below the RUN pad on the right-hand edge).
 The physical-pin column below is the header position from the datasheet
 (pads 1–20 run down the left edge, 21–40 up the right edge, USB at top).
 
 | GPIO | Physical pin | Function |
 |---|---|---|
 | GP14 | 19 | Integrator reset (0 = reset, 1 = integrate) |
-| GP15 | 20 | Ramp-mode external trigger output (PIO) |
+| GP15 | 20 | Unused since 2.7 (was the ramp trigger output; left unconfigured) |
 | GP16 | 21 | Event mode (0 = ME, 1 = SE) — bottom-right corner pad |
-| GP17 | 22 | Capacitor bank bit 0 |
-| GP18 | 23 | Capacitor bank bit 1 |
-| GP19 | 24 | Capacitor bank bit 2 |
+| GP17 | 22 | Unused since 2.8 (was the ramp trigger output in 2.7; left unconfigured) |
+| GP18 | 24 | Capacitor bank bit 0 |
+| GP19 | 25 | Capacitor bank bit 1 |
+| GP20 | 26 | Capacitor bank bit 2 |
+| GP22 | 29 | Ramp-mode external trigger output (PIO, CONV_START — 2.8: moved from GP17) |
 | GP26 | 31 | ADC input (channel 0), 12 bit, single channel |
 
-For bench measurements: 3V3 rail on pad 36, GND on pads 3, 8, 13, 18, 28,
-33, 38.
+For bench measurements: 3V3 rail on pad 36, GND on pads 3, 8, 13, 18, 23,
+28, 33, 38.
+
+**Drive strength:** every output keeps the RP2350 pad default (4 mA; the
+firmware never changes it). The datasheet specifies each pad for 2, 4, 8
+or 12 mA (VOH ≥ 2.62 V, VOL ≤ 0.5 V at 3.3 V) and lists no per-pin
+absolute maximum current — a load above the configured strength is outside
+spec. CONV_START is meant for a high-impedance clock input (the NI's PFI2)
+and a scope probe only: 2.8 exists because the bench board's GP17 pad
+stopped driving low after it was loaded with ~10 mA.
 
 ## Serial protocol
 
@@ -38,10 +48,10 @@ USB CDC (baud rate irrelevant). Commands are ASCII, terminated by `\n` or
 
 | Command | Meaning | Reply |
 |---|---|---|
-| `V` | Identity probe | `V PICO2DAQ 2.5 <16-hex board id> <clk MHz>\n` |
+| `V` | Identity probe | `V PICO2DAQ 2.8 <16-hex board id> <clk MHz>\n` |
 | `Q` | Status / diagnostics | `Q run=<0\|1> mode=<noramp\|ramp> gen=<pio\|c\|fpio\|tpio\|rpio> int=%.3f reset=%.3f dt=%.3f div=<int>.<frac8> pulses=%lu caps=<b0b1b2> event=<ME\|SE> dropped=%lu\n` — `gen` = active ramp generator (`pio` dt-scaled, `c` software, `fpio` fixed-clock, `tpio` transient-test); in ramp mode `int`/`reset`/`dt` are the quantized values the generator will actually produce; `div` = PIO clock divider in 16.8 format (fractional part in 1/256 units, zero-padded to 3 digits; `1.000` on the fixed-clock generator); `pulses` = CONV_START pulses programmed into the generator (0 in no-ramp mode); `caps` and `event` are read back from the pads, so an externally dragged-down line shows 0 |
 | `RS` / `RM` | Event mode pin high (SE) / low (ME) | `D`/`E` |
-| `C b0 b1 b2` | Capacitor bits, e.g. `C101` (first char = GP17) | `D`/`E` |
+| `C b0 b1 b2` | Capacitor bits, e.g. `C101` (first char = GP18, cap bit 0) | `D`/`E` |
 | `XN` / `XR` | Select no-ramp (ADC) / ramp (PIO trigger) mode | `D`/`E` |
 | `T <int_us>,<reset_us>` | Integration and reset times in µs (manual path) | `D`/`E` |
 | `P <dt_us>` | Ramp pulse spacing in µs (manual path) | `D`/`E` |
@@ -172,7 +182,8 @@ waveforms are directly comparable on the scope.
   against its mirror; a mismatch is a hard configure failure (logged).
   `connect()` refuses any firmware below **2.5** (2.5 fixed the software
   generator's reset phase — a stale DWT anchor ran reset for up to one
-  dt; 2.4 shortened its period; 2.3 added `GT`/`A`; 2.2 added `GF`/`F`). The transient test is an explicit UI
+  dt; 2.4 shortened its period; 2.3 added `GT`/`A`; 2.2 added `GF`/`F`;
+  2.8 moved CONV_START to GP22, 2.7 to GP17). The transient test is an explicit UI
   option (never auto-selected): dt pinned to 1 µs, the reset settable
   from 1 µs in 1 µs steps — below the validated measurement minimum —
   with the first edge 100 ns after the reset release.

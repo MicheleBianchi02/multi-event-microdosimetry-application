@@ -44,7 +44,6 @@ logger = logging.getLogger(__name__)
 POLL_MS = 250              # UI poll of the sink (never on the sink thread)
 ARM_WAIT_S = 3.0           # same arm -> start contract as a normal run
 PREVIEW_MAX_POINTS = 200_000   # mean-pool longer ramps before painting
-CDS_HIST_BINS = 256
 
 # Stall diagnosis: with no progress on the input counters for this long,
 # say so loudly (log + status bar) and say WHICH stall it is — zero samples
@@ -53,8 +52,44 @@ CDS_HIST_BINS = 256
 STALL_DIAG_S = 10
 LOG_EVERY_N_WINDOWS = 25   # INFO heartbeat while averaging
 
+# CDS histogram safety cap: the bins are 1 LSB wide by construction; the
+# user can coarsen them to 2^b LSB for readability, and only wildly spread
+# (railed/degenerate) data would exceed this cap, after which the bins
+# group further (same pattern as the MCA display bins in the running
+# window — an unbounded filled bar graph crashes the raster)
+CDS_HIST_MAX_BINS = 8192
+# bin-width selector entries: 2^b LSB, from the theoretical 1 LSB up
+CDS_HIST_BITS = (0, 1, 2, 3, 4, 5, 6)
+
 # (label, seconds) — one shared unit for the four selection inputs
 TIME_UNITS = (("µs", 1e-6), ("ms", 1e-3), ("s", 1.0))
+
+
+def _cds_hist_bins(diff: np.ndarray, lsb: float,
+                   max_bins: int = CDS_HIST_MAX_BINS,
+                   group_lsb: int = 1):
+    """LSB-quantized histogram of the CDS difference.
+
+    stop − start is an exact INTEGER number of LSBs (both samples are
+    quantized), so the natural bin is exactly one LSB wide, centered on the
+    discrete values — a generic np.histogram would drop its edges between
+    values and beat against the quantization grid, unevenly splitting
+    neighboring LSB levels.  Empty LSB levels appear as zero-height bins
+    (the quantization comb is itself information).
+
+    ``group_lsb`` coarsens the bin to 2^b LSB (readability on a 20-bit ADC
+    where the 1-LSB comb is too fine); the grouping stays aligned to the
+    LSB grid.  If the span still exceeds ``max_bins`` (railed/degenerate
+    data) the bins group further.  Returns (centers_v, counts, width_v)."""
+    k = np.rint(diff / lsb).astype(np.int64)
+    k0 = int(k.min())
+    span = int(k.max()) - k0 + 1
+    group = max(int(group_lsb) if group_lsb else 1,
+                -(-span // max_bins), 1)
+    n_bins = -(-span // group)
+    counts = np.bincount((k - k0) // group, minlength=n_bins)
+    centers = (k0 + np.arange(n_bins) * group + (group - 1) / 2.0) * lsb
+    return centers, counts, group * lsb
 
 
 class LiveRampWindow(QMainWindow):
@@ -281,9 +316,28 @@ class LiveRampWindow(QMainWindow):
         self.cds_hist_plot.setLabel("bottom", "stop − start", units="V")
         self.cds_hist_plot.setLabel("left", "counts")
         self.cds_hist_plot.showGrid(x=True, y=True, alpha=0.25)
+
+        # Bin width in bits: 2^b LSB per bar.  b = 0 is the theoretical
+        # resolution (the CDS difference is an integer number of LSBs);
+        # higher b coarsens the comb for readability on a 20-bit ADC.
+        # Display-only: the averaging and the exported series are untouched.
+        self.hist_bin_combo = QComboBox()
+        for b in CDS_HIST_BITS:
+            self.hist_bin_combo.addItem(f"2^{b} LSB" + (" (1 LSB)" if b == 0 else ""), b)
+        self.hist_bin_combo.setToolTip(
+            "Histogram bin width in LSB.  2^0 = 1 LSB is the theoretical "
+            "resolution (stop − start is an integer number of LSBs).  "
+            "Coarser bins only change the display.")
+        self.hist_bin_combo.currentIndexChanged.connect(self._on_hist_bin_changed)
+        hist_controls = QHBoxLayout()
+        hist_controls.addWidget(QLabel("Bin width:"))
+        hist_controls.addWidget(self.hist_bin_combo)
+        hist_controls.addStretch(1)
+
         cds = QWidget()
         cds_l = QVBoxLayout(cds)
         cds_l.addWidget(self.cds_stats_label)
+        cds_l.addLayout(hist_controls)
         cds_l.addWidget(self.cds_hist_plot, 1)
         self.tabs.addTab(cds, "CDS")
 
@@ -815,6 +869,12 @@ class LiveRampWindow(QMainWindow):
                     f"std {arr.std(ddof=1) if arr.size > 1 else 0.0:.3e} V · "
                     f"min {arr.min():+.6e} · max {arr.max():+.6e}")
 
+        sink = self.sink
+        lsb = (sink.volts_max - sink.volts_min) / (2 ** sink.adc_bits - 1)
+        group_lsb = 2 ** self.hist_bin_combo.currentData()
+        centers, counts, width = _cds_hist_bins(diff, lsb,
+                                                group_lsb=group_lsb)
+
         lines = [
             f"windows: {diff.size:,}",
             stats_line("start", snap["start_v"]),
@@ -822,18 +882,20 @@ class LiveRampWindow(QMainWindow):
             stats_line("diff ", diff),
             f"diff variance: "
             f"{diff.var(ddof=1) if diff.size > 1 else 0.0:.6e} V²",
+            f"histogram bin: {width / lsb:g} LSB = {width:.6g} V",
         ]
         self.cds_stats_label.setText("\n".join(lines))
 
         self.cds_hist_plot.clear()
-        hist, edges = np.histogram(diff, bins=CDS_HIST_BINS)
-        centers = 0.5 * (edges[:-1] + edges[1:])
-        widths = np.maximum(edges[1:] - edges[:-1], 1e-15)
-        bg = pg.BarGraphItem(x=centers, height=hist, width=widths,
+        bg = pg.BarGraphItem(x=centers, height=counts, width=width,
                              brush="#1f77b4", pen=None)
         self.cds_hist_plot.addItem(bg)
 
     # ------------------------------------------------------------ reset
+
+    def _on_hist_bin_changed(self, _index):
+        """Display-only rebinning of the CDS histogram (no reset)."""
+        self._draw_cds()
 
     def _on_reset(self):
         if self.sink is None:
